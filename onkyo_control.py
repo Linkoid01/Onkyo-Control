@@ -69,6 +69,49 @@ INPUT_SOURCES = [
 SOURCE_LABEL_TO_CODE = {label: code for code, label in INPUT_SOURCES}
 SOURCE_CODE_TO_LABEL = {code: label for code, label in INPUT_SOURCES}
 
+# Tone control (bass/treble), Main zone only, via the TFR command.
+# (Zone 2's ZTN command was tried and didn't work on this unit.)
+# Values are -10..+10 dB, encoded as sign + one hex digit: "-A".."00".."+A".
+# Onkyo receivers of this generation step tone in 2 dB increments; the app
+# re-queries after every change, so the slider always shows what the
+# receiver actually accepted. Change TONE_STEP to 1 if your unit allows it.
+TONE_MIN, TONE_MAX, TONE_STEP = -10, 10, 2
+
+
+def encode_tone(value: int) -> str:
+    """-10..+10 -> '-A'..'00'..'+A'."""
+    if value == 0:
+        return "00"
+    return f"{'+' if value > 0 else '-'}{abs(value):X}"
+
+
+def decode_tone(token: str):
+    """'-A'/'00'/'+4' -> int, or None if unparseable."""
+    token = token.strip().upper()
+    if token == "00":
+        return 0
+    if len(token) == 2 and token[0] in "+-":
+        try:
+            magnitude = int(token[1], 16)
+        except ValueError:
+            return None
+        return magnitude if token[0] == "+" else -magnitude
+    return None
+
+
+def parse_tone_response(text: str, prefix: str):
+    """Parse e.g. 'TFRB+4T-2' -> (4, -2). Either value may be None."""
+    if not text.startswith(prefix):
+        return None, None
+    body = text[len(prefix):].upper()
+    bass = treble = None
+    b_idx, t_idx = body.find("B"), body.find("T")
+    if b_idx != -1:
+        bass = decode_tone(body[b_idx + 1:b_idx + 3])
+    if t_idx != -1:
+        treble = decode_tone(body[t_idx + 1:t_idx + 3])
+    return bass, treble
+
 # ---------------------------------------------------------------------------
 # eISCP protocol helpers
 # ---------------------------------------------------------------------------
@@ -125,15 +168,80 @@ def extract_frames(buffer: bytes):
     return frames, buffer
 
 
+# The receiver's network stack is small and slow: opening several TCP
+# connections at once makes it drop or refuse some of them. All traffic is
+# therefore serialized through this lock, with a short pause between uses.
+_IO_LOCK = threading.Lock()
+_IO_GAP = 0.15          # seconds between connections
+_last_io_end = [0.0]
+
+
+def _wait_for_gap():
+    wait = _last_io_end[0] + _IO_GAP - time.time()
+    if wait > 0:
+        time.sleep(wait)
+
+
 class ReceiverConnection:
-    """A small persistent-ish TCP connection to the receiver."""
+    """Short-lived TCP connections to the receiver, one at a time."""
 
     def __init__(self, host: str, port: int = EISCP_PORT, timeout: float = 3.0):
         self.host = host
         self.port = port
         self.timeout = timeout
 
+    def query_batch(self, queries, gap: float = 0.1, settle: float = 2.5) -> dict:
+        """Send several queries over ONE connection, spaced `gap` seconds
+        apart, and collect replies. `queries` is a list of (command, prefix).
+        Returns {prefix: reply_text} for every prefix that got an answer."""
+        wanted = {prefix for _, prefix in queries}
+        results = {}
+        with _IO_LOCK:
+            _wait_for_gap()
+            try:
+                with socket.create_connection((self.host, self.port), timeout=self.timeout) as sock:
+                    buffer = b""
+
+                    def drain(until):
+                        nonlocal buffer
+                        while time.time() < until and not wanted.issubset(results):
+                            sock.settimeout(max(0.01, until - time.time()))
+                            try:
+                                chunk = sock.recv(4096)
+                            except socket.timeout:
+                                return True
+                            if not chunk:
+                                return False  # receiver closed the connection
+                            buffer += chunk
+                            frames, buffer = extract_frames(buffer)
+                            for frame in frames:
+                                text = parse_packet(frame)
+                                for prefix in wanted:
+                                    if prefix not in results and text.startswith(prefix):
+                                        results[prefix] = text
+                        return True
+
+                    for command, _ in queries:
+                        sock.sendall(build_packet(command))
+                        if not drain(time.time() + gap):
+                            break
+                    else:
+                        drain(time.time() + settle)
+            except OSError:
+                pass  # return whatever arrived before the failure
+            finally:
+                _last_io_end[0] = time.time()
+        return results
+
     def send_command(self, command: str, read_response: bool = True, expect_prefix: str = None) -> str:
+        with _IO_LOCK:
+            _wait_for_gap()
+            try:
+                return self._send_command(command, read_response, expect_prefix)
+            finally:
+                _last_io_end[0] = time.time()
+
+    def _send_command(self, command: str, read_response: bool = True, expect_prefix: str = None) -> str:
         """Send a command. If read_response is True, read messages from the
         receiver until one matching expect_prefix arrives (or, if
         expect_prefix is None, return the first message received). A
@@ -225,20 +333,20 @@ class OnkyoApp(tk.Tk):
         self.main_source = tk.StringVar(value="")
         self.zone2_source = tk.StringVar(value="")
         self.source_combos = {}  # is_zone2 -> ttk.Combobox
+        # Tone: (is_zone2, "bass"/"treble") -> IntVar / StringVar for display
+        # Main zone only (Zone 2 tone isn't supported on this unit).
+        self.tone_vars = {}
+        self.tone_text = {}
+        for kind in ("bass", "treble"):
+            self.tone_vars[(False, kind)] = tk.IntVar(value=0)
+            self.tone_text[(False, kind)] = tk.StringVar(value="0 dB")
 
         self._load_config()
         self._build_ui()
 
         if self.host:
             self.status_var.set(f"Configured: {self.host}")
-            self.after(300, lambda: self._query_power(False))
-            self.after(300, lambda: self._query_power(True))
-            self.after(300, lambda: self._query_volume(False))
-            self.after(300, lambda: self._query_volume(True))
-            self.after(300, lambda: self._query_mute(False))
-            self.after(300, lambda: self._query_mute(True))
-            self.after(300, lambda: self._query_source(False))
-            self.after(300, lambda: self._query_source(True))
+            self.after(300, self._query_all_status)
 
     # ---- config ----
     def _load_config(self):
@@ -337,6 +445,24 @@ class OnkyoApp(tk.Tk):
                    lambda event: self._select_source(is_zone2, source_var.get()))
         self.source_combos[is_zone2] = combo
 
+        if is_zone2:
+            # Zone 2 tone (ZTN) didn't work on this unit, so Zone 2 has no tone controls.
+            return frame
+
+        tone_frame = ttk.Frame(frame)
+        tone_frame.pack(padx=10, pady=(0, 10))
+        for row, kind in enumerate(("bass", "treble")):
+            ttk.Label(tone_frame, text=kind.capitalize(), width=7).grid(row=row, column=0, sticky="w")
+            ttk.Button(tone_frame, text="-", width=3,
+                       command=lambda k=kind: self._tone_step(is_zone2, k, -TONE_STEP)).grid(row=row, column=1)
+            ttk.Scale(tone_frame, from_=TONE_MIN, to=TONE_MAX, orient="horizontal", length=110,
+                      variable=self.tone_vars[(is_zone2, kind)],
+                      command=lambda v, k=kind: self._tone_drag(is_zone2, k, v)).grid(row=row, column=2, padx=4)
+            ttk.Button(tone_frame, text="+", width=3,
+                       command=lambda k=kind: self._tone_step(is_zone2, k, TONE_STEP)).grid(row=row, column=3)
+            ttk.Label(tone_frame, textvariable=self.tone_text[(is_zone2, kind)], width=6,
+                      anchor="e").grid(row=row, column=4, padx=(4, 0))
+
         return frame
 
     # ---- actions ----
@@ -344,14 +470,66 @@ class OnkyoApp(tk.Tk):
         self.host = self.host_entry.get().strip()
         self._save_config()
         self.status_var.set(f"Configured: {self.host}")
-        self._query_power(False)
-        self._query_power(True)
-        self._query_volume(False)
-        self._query_volume(True)
-        self._query_mute(False)
-        self._query_mute(True)
-        self._query_source(False)
-        self._query_source(True)
+        self._query_all_status()
+
+    STATUS_QUERIES = [
+        ("PWRQSTN", "PWR"), ("ZPWQSTN", "ZPW"),
+        ("MVLQSTN", "MVL"), ("ZVLQSTN", "ZVL"),
+        ("AMTQSTN", "AMT"), ("ZMTQSTN", "ZMT"),
+        ("SLIQSTN", "SLI"), ("SLZQSTN", "SLZ"),
+        ("TFRQSTN", "TFR"),  # Main zone tone only
+    ]
+
+    def _query_all_status(self, on_done=None):
+        """Query every tracked setting for both zones over a single
+        connection, then retry once for anything that didn't answer."""
+        if not self.host:
+            return
+        conn = ReceiverConnection(self.host)
+        queries = self.STATUS_QUERIES
+
+        def worker():
+            results = conn.query_batch(queries)
+            missing = [q for q in queries if q[1] not in results]
+            if missing:
+                time.sleep(0.5)
+                results.update(conn.query_batch(missing))
+            self.after(0, lambda: self._apply_status(results, on_done))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_status(self, results, on_done=None):
+        for prefix, text in results.items():
+            self._apply_reply(prefix, text)
+        # Power/mute with no answer show "Unknown" rather than a stale value
+        for prefix, is_zone2 in (("PWR", False), ("ZPW", True)):
+            if prefix not in results:
+                self._update_power_indicator(is_zone2, None)
+        for prefix, is_zone2 in (("AMT", False), ("ZMT", True)):
+            if prefix not in results:
+                self._update_mute_indicator(is_zone2, None)
+        if on_done:
+            on_done(len(results), len(self.STATUS_QUERIES))
+
+    def _apply_reply(self, prefix, text):
+        value = text[len(prefix):]
+        unavailable = value.upper().startswith("N/A")
+        if prefix in ("PWR", "ZPW"):
+            self._update_power_indicator(prefix == "ZPW", None if unavailable else value[:2] == "01")
+        elif prefix in ("AMT", "ZMT"):
+            self._update_mute_indicator(prefix == "ZMT", None if unavailable else value[:2] == "01")
+        elif prefix in ("MVL", "ZVL") and not unavailable:
+            try:
+                self._update_volume(prefix == "ZVL", int(value, 16))
+            except ValueError:
+                pass
+        elif prefix in ("SLI", "SLZ") and not unavailable:
+            label = SOURCE_CODE_TO_LABEL.get(value[:2].upper())
+            if label:
+                self._update_source(prefix == "SLZ", label)
+        elif prefix == "TFR" and not unavailable:
+            bass, treble = parse_tone_response(text, "TFR")
+            self._update_tone(False, bass, treble)
 
     def _discover(self):
         self.status_var.set("Discovering...")
@@ -369,14 +547,7 @@ class OnkyoApp(tk.Tk):
             self.host_entry.insert(0, ip)
             self._save_config()
             self.status_var.set(f"Found {model} at {ip}")
-            self._query_power(False)
-            self._query_power(True)
-            self._query_volume(False)
-            self._query_volume(True)
-            self._query_mute(False)
-            self._query_mute(True)
-            self._query_source(False)
-            self._query_source(True)
+            self.after(0, self._query_all_status)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -390,28 +561,50 @@ class OnkyoApp(tk.Tk):
         if not self._require_host():
             return
         self.status_var.set("Fetching status...")
-        self._query_power(False)
-        self._query_power(True)
-        self._query_volume(False)
-        self._query_volume(True)
-        self._query_mute(False)
-        self._query_mute(True)
-        self._query_source(False)
-        self._query_source(True)
-        self.after(1500, lambda: self.status_var.set(f"Status updated: {self.host}"))
 
-    def _send(self, command):
+        def done(got, total):
+            if got == total:
+                self.status_var.set(f"Status updated: {self.host}")
+            else:
+                self.status_var.set(f"Status: {got}/{total} replies from {self.host} - try again")
+
+        self._query_all_status(on_done=done)
+
+    def _send(self, command, coalesce_key=None):
+        """Send a command in the background. With a coalesce_key (used by the
+        volume and tone sliders), only the newest pending value for that key
+        is sent, so dragging a slider doesn't queue up dozens of commands."""
         if not self._require_host():
             return
-        conn = ReceiverConnection(self.host)
+        host = self.host
+        if coalesce_key is None:
+            threading.Thread(target=self._send_now, args=(host, command), daemon=True).start()
+            return
+
+        if not hasattr(self, "_pending"):
+            self._pending, self._senders, self._pending_lock = {}, set(), threading.Lock()
+        with self._pending_lock:
+            self._pending[coalesce_key] = command
+            if coalesce_key in self._senders:
+                return  # a sender is already running; it will pick this up
+            self._senders.add(coalesce_key)
 
         def worker():
-            try:
-                conn.send_command(command, read_response=False)
-            except (socket.timeout, OSError) as e:
-                self.status_var.set(f"Error: {e}")
+            while True:
+                with self._pending_lock:
+                    cmd = self._pending.pop(coalesce_key, None)
+                    if cmd is None:
+                        self._senders.discard(coalesce_key)
+                        return
+                self._send_now(host, cmd)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _send_now(self, host, command):
+        try:
+            ReceiverConnection(host).send_command(command, read_response=False)
+        except (socket.timeout, OSError) as e:
+            self.after(0, lambda: self.status_var.set(f"Error: {e}"))
 
     def _power(self, is_zone2, on):
         prefix = "ZPW" if is_zone2 else "PWR"
@@ -422,6 +615,8 @@ class OnkyoApp(tk.Tk):
         self.after(1200, lambda: self._query_power(is_zone2))
         if on:
             self.after(1200, lambda: self._query_volume(is_zone2))
+            if not is_zone2:
+                self.after(1200, lambda: self._query_tone(False))
 
     def _query_power(self, is_zone2):
         if not self.host:
@@ -527,6 +722,66 @@ class OnkyoApp(tk.Tk):
         var = self.zone2_source if is_zone2 else self.main_source
         var.set(label)
 
+    # ---- tone (bass / treble) ----
+    def _snap_tone(self, value):
+        value = int(round(float(value) / TONE_STEP)) * TONE_STEP
+        return max(TONE_MIN, min(TONE_MAX, value))
+
+    def _show_tone(self, is_zone2, kind, value):
+        self.tone_vars[(is_zone2, kind)].set(value)
+        self.tone_text[(is_zone2, kind)].set(f"{value:+d} dB" if value else "0 dB")
+
+    def _tone_drag(self, is_zone2, kind, raw_value):
+        value = self._snap_tone(raw_value)
+        if value == getattr(self, "_last_tone_sent", {}).get((is_zone2, kind)):
+            # Still snap the slider/label, but don't resend the same value
+            self._show_tone(is_zone2, kind, value)
+            return
+        self._set_tone(is_zone2, kind, value)
+
+    def _tone_step(self, is_zone2, kind, delta):
+        current = self.tone_vars[(is_zone2, kind)].get()
+        self._set_tone(is_zone2, kind, self._snap_tone(current + delta))
+
+    def _set_tone(self, is_zone2, kind, value):
+        if not hasattr(self, "_last_tone_sent"):
+            self._last_tone_sent = {}
+        self._last_tone_sent[(is_zone2, kind)] = value
+        self._show_tone(is_zone2, kind, value)
+        prefix = "ZTN" if is_zone2 else "TFR"
+        letter = "B" if kind == "bass" else "T"
+        self._send(f"{prefix}{letter}{encode_tone(value)}", coalesce_key=f"{prefix}{letter}")
+        # Confirm what the receiver actually applied
+        key = f"_tone_confirm_{int(is_zone2)}"
+        pending = getattr(self, key, None)
+        if pending:
+            self.after_cancel(pending)
+        setattr(self, key, self.after(800, lambda: self._query_tone(is_zone2)))
+
+    def _query_tone(self, is_zone2):
+        if not self.host:
+            return
+        prefix = "ZTN" if is_zone2 else "TFR"
+        conn = ReceiverConnection(self.host)
+
+        def worker():
+            bass = treble = None
+            try:
+                resp = conn.send_command(f"{prefix}QSTN", read_response=True, expect_prefix=prefix)
+                bass, treble = parse_tone_response(resp, prefix)
+            except (socket.timeout, OSError):
+                pass
+            self.after(0, lambda: self._update_tone(is_zone2, bass, treble))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_tone(self, is_zone2, bass, treble):
+        sent = getattr(self, "_last_tone_sent", {})
+        for kind, value in (("bass", bass), ("treble", treble)):
+            if value is not None:
+                sent[(is_zone2, kind)] = value
+                self._show_tone(is_zone2, kind, value)
+
     def _query_volume(self, is_zone2):
         if not self.host:
             return
@@ -562,7 +817,7 @@ class OnkyoApp(tk.Tk):
         var.set(int(value))
 
         prefix = "ZVL" if is_zone2 else "MVL"
-        self._send(f"{prefix}{value:02X}")
+        self._send(f"{prefix}{value:02X}", coalesce_key=prefix)
 
     def _volume_step(self, is_zone2, delta):
         var = self.zone2_volume if is_zone2 else self.main_volume
